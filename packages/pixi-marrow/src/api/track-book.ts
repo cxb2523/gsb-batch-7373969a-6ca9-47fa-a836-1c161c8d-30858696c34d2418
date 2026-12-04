@@ -116,6 +116,22 @@ export class TrackBook {
         if (this.lasts[handle.track] === handle) this.lasts[handle.track] = undefined;
         handle.release(handle.cause ?? cause ?? 'interrupted');
     }
+
+    /**
+     * Ends every handle the book still holds and forgets all entries. `MarrowSpine.destroy` calls
+     * it after the engine's dispose events were absorbed, as the guarantee behind
+     * `Track.finished`: a playing or queued Track whose entry reported no dispose event still
+     * resolves, with the `destroyed` reason when nothing ended it first. The first reason a
+     * handle settled with stays. The book is empty after this, so a second call does nothing.
+     *
+     * @example
+     * book.closeAll('destroyed');
+     */
+    closeAll(cause: TrackEnd): void {
+        for (const handle of this.handles.values()) handle.release(handle.cause ?? cause);
+        this.handles.clear();
+        this.lasts.length = 0;
+    }
 }
 
 /** Notes what an event says of the end of an entry: why it will end, or that it has. */

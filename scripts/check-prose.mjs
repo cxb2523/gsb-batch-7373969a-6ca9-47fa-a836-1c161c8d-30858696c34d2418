@@ -20,7 +20,7 @@
  * usage: node scripts/check-prose.mjs [--advisory] [files...]   (default: every doc and source file in scope)
  */
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
-import { extname, join, relative } from 'node:path';
+import { extname, join, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
@@ -184,7 +184,8 @@ const NAMES = /\b(display (?:objects?|lists?)|pixel checks?|the check|a check)\b
 const ADVISORY = process.argv.includes('--advisory');
 
 function walk(path) {
-    const rel = relative(root, path);
+    // the skip patterns use `/`, so compare paths with the same separators on every platform
+    const rel = relative(root, path).split(sep).join('/');
 
     if (SKIP.some((re) => re.test(`${rel}/`) || re.test(rel))) return [];
     if (!existsSync(path)) return [];
@@ -315,7 +316,8 @@ for (const entry of named.length > 0 ? [] : SCOPE) {
         );
     }
 }
-const report = (file, line, message) => problems.push(`${relative(root, file)}:${line}  ${message}`);
+const report = (file, line, message) =>
+    problems.push(`${relative(root, file).split(sep).join('/')}:${line}  ${message}`);
 
 for (const file of files) {
     const text = readFileSync(file, 'utf8');

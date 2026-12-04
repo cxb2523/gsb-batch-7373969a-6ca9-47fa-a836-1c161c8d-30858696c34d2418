@@ -85,6 +85,23 @@ export class EventPump {
     /** The second list: events that listeners cause wait in `pending` for the next flush. */
     private spare = new EventList();
     private emitting = false;
+    /** True after the owning display object was destroyed: no event may be emitted again. */
+    private closed = false;
+
+    /**
+     * Drops every buffered event of both lists and seals the pump. Called by `destroy()`: events
+     * the engine produced for the clearing are discarded, and a flush that a re-entrant update or
+     * a late call reaches afterwards emits nothing. A flush already on the stack stops at once
+     * because the list it walks is cleared.
+     *
+     * @example
+     * pump.close();
+     */
+    close(): void {
+        this.closed = true;
+        this.pending.clear();
+        this.spare.clear();
+    }
 
     /**
      * Emits what waits, in order. It stops when a listener destroys the display object.
@@ -95,13 +112,14 @@ export class EventPump {
         const list = this.pending;
 
         // a listener that calls update: the events of that update wait for the next one
-        if (list.types.length === 0 || this.emitting) return;
+        if (this.closed || list.types.length === 0 || this.emitting) return;
         // what listeners cause is emitted by the next update, so a listener cannot loop forever
         this.pending = this.spare;
         this.spare = list;
         this.emitting = true;
         try {
-            for (let i = 0; i < list.types.length && !sink.destroyed; i++) emitOne(sink, events, list, i);
+            for (let i = 0; i < list.types.length && !this.closed && !sink.destroyed; i++)
+                emitOne(sink, events, list, i);
         } finally {
             this.emitting = false;
             list.clear();

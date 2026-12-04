@@ -1,5 +1,5 @@
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
-import { dirname, join, relative, resolve } from 'node:path';
+import { dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { MarrowError, MarrowSpine } from '../../src/index';
@@ -16,6 +16,11 @@ const pkgDir = fileURLToPath(new URL('../../', import.meta.url));
 const srcDir = join(pkgDir, 'src');
 const IMPORT =
     /(?:\bimport|\bexport)\s[^'";]*?\bfrom\s*['"]([^'"]+)['"]|\bimport\s*\(\s*['"]([^'"]+)['"]\s*\)|\bimport\s*['"]([^'"]+)['"]/g;
+
+/** A path relative to `src`, written with the `/` separators the source imports use, also on Windows. */
+function sourceRelative(file: string): string {
+    return relative(srcDir, file).split(sep).join('/');
+}
 
 /**
  * What a source file imports: files of the source and packages. With `upfront` only what a
@@ -59,7 +64,7 @@ function reach(entry: string, upfront = false): { files: Set<string>; packages: 
         for (const name of found.packages) packages.add(name);
     }
 
-    return { files: new Set([...files].map((file) => relative(srcDir, file))), packages };
+    return { files: new Set([...files].map(sourceRelative)), packages };
 }
 
 /** A message of the probes, and a reason of the perf report: text that only their code holds. */
@@ -78,7 +83,7 @@ const sizeCheck = (): string => readFileSync(join(pkgDir, '../../scripts/size-ch
 function holdersOf(text: string): string[] {
     return sourceFiles(srcDir)
         .filter((file) => readFileSync(file, 'utf8').includes(text))
-        .map((file) => relative(srcDir, file));
+        .map(sourceRelative);
 }
 
 function sourceFiles(dir: string): string[] {
@@ -177,7 +182,7 @@ describe('the code behind perf.report and perf.memory', () => {
         const importers = sourceFiles(srcDir)
             .filter((file) => !lazy.has(file))
             .filter((file) => imports(file, true).files.some((target) => lazy.has(target)))
-            .map((file) => relative(srcDir, file));
+            .map(sourceRelative);
 
         // `inspect` of pixi-marrow/diagnose reads an instance with the same code, and is no part of the root import
         expect(importers).toEqual(['diagnose/inspect.ts']);
@@ -287,7 +292,7 @@ describe('the code of the mesh mode, the code for clips and the code that cuts o
         const importers = sourceFiles(srcDir)
             .filter((file) => !lazy.has(file))
             .filter((file) => imports(file, true).files.some((target) => lazy.has(target)))
-            .map((file) => relative(srcDir, file));
+            .map(sourceRelative);
 
         expect(importers).toEqual([]);
     });

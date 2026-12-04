@@ -345,11 +345,10 @@ export class MarrowSpine<N extends MarrowNames = MarrowNames> extends SpinePhysi
     }
 
     /**
-     * Stops updating and frees what this instance holds. Every {@link Track} of it resolves its
-     * `finished`, with `destroyed` when nothing ended it before. The asset is shared: it stays
-     * loaded while an owner or another instance holds it, and ends when this one was its last
-     * holder. That is the case after `MarrowSpine.load`, which gives its hold to the instance.
-     * See the class for what the object does after this.
+     * Stops updating and frees this instance. Every {@link Track} resolves `finished` with
+     * `destroyed` when nothing ended it first, playing or queued; the book sweep and the sealed
+     * pump guarantee that resolution and drop buffered events, so none emits after this. A second
+     * call does nothing. The shared asset ends only at its last holder, as after `MarrowSpine.load`.
      */
     override destroy(options?: DestroyOptions): void {
         if (this.destroyed) return;
@@ -358,7 +357,8 @@ export class MarrowSpine<N extends MarrowNames = MarrowNames> extends SpinePhysi
         // a combined skin stays while an engine shows it
         if (this.engine.skins.length > 1) this.engine.setSkin(-1);
         this.absorb('destroyed');
-        this.pump.pending.clear();
+        this.book.closeAll('destroyed');
+        this.pump.close();
         this.links?.clear();
         this.linkTo(undefined);
         this.idle?.destroy();
