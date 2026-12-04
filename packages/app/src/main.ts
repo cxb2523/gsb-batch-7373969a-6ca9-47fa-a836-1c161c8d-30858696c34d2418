@@ -9,6 +9,7 @@ import { type MatchSettings } from '@bash-fighter/sim';
 import { Hud } from './ui/hud.ts';
 import { SpectatorBanner } from './ui/spectator-banner.ts';
 import { SimMatchAdapter } from './spectator/sim-adapter.ts';
+import { NetMatchAdapter } from './spectator/net-adapter.ts';
 import { SpectatorController } from './spectator/controller.ts';
 import { NetMatch, clearStoredResumeToken, type ConnectionState } from './net-match.ts';
 import { getMatchesPlayed } from './matches-played.ts';
@@ -93,9 +94,31 @@ if (showDebugHint) {
 
 let match: Match | null = null;
 let adapter: SimMatchAdapter | null = null;
+let netAdapter: NetMatchAdapter | null = null;
 let spectator: SpectatorController | null = null;
 let matchGeneration = 0;
 let lastFrameTimeMs: number | null = null;
+
+/**
+ * Release the current match's spectator camera state. Called on match end,
+ * when a new match tears down whichever match was running (local or online),
+ * and alongside renderer destruction. The SpectatorController owns the single
+ * cyclic target roster and the SmoothedCamera's easing progress; disposing
+ * it and dropping every module reference means the next match builds a
+ * fresh controller and can never inherit the previous match's focus cursor
+ * or a half-finished camera glide (the A5 lifecycle requirement).
+ */
+function releaseSpectator(): void {
+  spectator?.dispose();
+  spectator = null;
+  adapter = null;
+  netAdapter = null;
+  lastFrameTimeMs = null;
+  // The banner is the spectator session's only persistent UI; hide it too so
+  // a finished/abandoned match's "You finished … · TAB/O" hint cannot
+  // survive into the next match (both begin* paths hide it as well).
+  spectatorBanner.hide();
+}
 // Tracks which mode the most recently finished match was so the shared
 // win screen's "Rematch" button starts another match of the *same* kind
 // instead of always dropping back into the local two-player harness --
@@ -772,6 +795,10 @@ async function beginOnlineMatch(requeued = false, joinCode?: string, spectate = 
       inMatchFeedbackButton.classList.add('hidden');
   touchControls.hide();
   const generation = ++matchGeneration;
+  // Per-session frame clock for the online spectator smoother (the local
+  // path uses the module-level lastFrameTimeMs). Reset on every new match so
+  // the first spectator frame uses the fixed 1/60 dt instead of a stale gap.
+  let onlineLastFrameAtMs: number | null = null;
 
   if (match) {
     match.stop();
@@ -783,6 +810,9 @@ async function beginOnlineMatch(requeued = false, joinCode?: string, spectate = 
     netMatch.renderer.destroy();
     netMatch = null;
   }
+  // Release whatever spectator state the previous session (local or online)
+  // left before this online match builds its own controller.
+  releaseSpectator();
   canvasRoot.innerHTML = '';
 
   // Whatever the player typed on the start screen (persisted to
@@ -795,6 +825,13 @@ async function beginOnlineMatch(requeued = false, joinCode?: string, spectate = 
   const net = new NetMatch(serverUrl(), {
     onStateChange: (state, detail) => {
       setNetStatus(state, state === 'spectating' ? spectateFallbackNotice ?? detail : detail);
+      // A successful automatic reconnect arrives as a resumed 'welcome'
+      // with detail 'reconnected'. Rebuild the ONE cyclic spectator target
+      // list from the current alive roster; if the followed survivor was
+      // eliminated during the outage the controller 顺延-es to the next
+      // alive slot instead of staying pinned to a dead/old position. The
+      // first post-resume snapshot reconciles it again a frame later.
+      if (detail === 'reconnected') spectator?.resyncAfterReconnect();
       if (state !== 'waiting') netModeLine.classList.add('hidden');
       // The composed waiting screen (packages/app/src/ui/waiting-screen.ts)
       // owns this same moment: show it exactly while 'waiting', hide it for
@@ -860,6 +897,10 @@ async function beginOnlineMatch(requeued = false, joinCode?: string, spectate = 
     onMatchOver: (winnerIndex, resolved, leaderboard, settings) => {
       attackHint.dismiss();
       clearSpectateStallTimer();
+      // The match is over for everyone: release the spectator focus, cyclic
+      // roster and easing state now rather than letting them survive into
+      // the next match (the begin-* teardown releases again defensively).
+      releaseSpectator();
       // The sim has genuinely finished in every branch below (resolved
       // or an abandoned teardown) -- resume here once, rather than in
       // each branch, so nothing can fall through without it.
@@ -1034,10 +1075,74 @@ async function beginOnlineMatch(requeued = false, joinCode?: string, spectate = 
     onContextLost: onRendererContextLost,
     onContextRestored: onRendererContextRestored,
     onRenderStalled: onRendererRenderStalled,
+    // Online twin of beginMatch's transformFrame: the SAME
+    // SpectatorController/roster policy drives the NetMatch frame, fed by
+    // NetMatchAdapter over authoritative snapshots, so elimination
+    // takeover, reconnect rebuild and TAB/O targeting behave identically to
+    // the offline match.
+    transformFrame: (frame) => {
+      const currentSpectator = spectator;
+      const currentAdapter = netAdapter;
+      const currentNet = netMatch;
+      if (!currentSpectator || !currentAdapter || !currentNet) return frame;
+
+      const positions = frame.fighters.map((f) => ({ x: f.x, y: f.y }));
+      const seat = currentNet.seatSlot();
+      if (!currentSpectator.isActive) {
+        // Same activation trigger as the local path: this client's own seat
+        // just became eliminated, or this is a seatless ?watch= spectator
+        // whose first rendered frame starts the spectator camera.
+        const ownSeatEliminated = seat >= 0 && currentAdapter.status(seat).eliminated;
+        if (ownSeatEliminated || seat < 0) {
+          // Seed from the last battle camera the renderer drew. On a pure
+          // watcher's very first frame lastCamera is still undefined and
+          // the controller's constructor seed is used instead.
+          currentSpectator.activate(currentNet.renderer.lastCamera);
+          const ownStatus = seat >= 0 ? currentAdapter.status(seat) : null;
+          spectatorBanner.show(
+            ownStatus?.placement ?? currentAdapter.fighterCount,
+            currentAdapter.fighterCount,
+          );
+        }
+      }
+
+      if (!currentSpectator.isActive) {
+        return frame;
+      }
+
+      const now = performance.now();
+      const dtSeconds =
+        onlineLastFrameAtMs === null
+          ? 1 / 60
+          : Math.min(0.1, (now - onlineLastFrameAtMs) / 1000);
+      onlineLastFrameAtMs = now;
+
+      const { width, height } = currentNet.renderer.viewSize;
+      const arena = frame.liveArenaBounds ?? STATIC_ARENA;
+      const cameraOverride = currentSpectator.update({
+        positions,
+        viewWidth: width,
+        viewHeight: height,
+        arena,
+        dtSeconds,
+      });
+      return { ...frame, cameraOverride };
+    },
   }, audio, isQaSession(), requestedArenaId(), requeued, requestedJoinCode, requestedSpectate, autoContinued);
   netMatch = net;
   net.input.setBinding(0, currentBindings.p1);
   net.input.setBinding(1, currentBindings.p2);
+  // Online spectator camera shares the exact controller/roster implementation
+  // with local play, backed by the NetMatch snapshot adapter. localIndex -1
+  // because the real seat is only excluded via the eliminated roster (the
+  // takeover trigger fires only after that slot is gone) and a ?watch=
+  // connection has no seat at all.
+  netAdapter = new NetMatchAdapter(net);
+  spectator = new SpectatorController(netAdapter, -1, {
+    centerX: (STATIC_ARENA.minX + STATIC_ARENA.maxX) / 2,
+    centerY: (STATIC_ARENA.minY + STATIC_ARENA.maxY) / 2,
+    scale: 3,
+  });
   if (!(await initWithTimeout(net.init(canvasRoot), 'online match'))) return;
   net.connect(name, characterId);
   if (touchCapable) net.input.setTouchSource(LOCAL_SLOT, touchControls.source);
@@ -1177,6 +1282,9 @@ async function beginMatch(): Promise<void> {
     match.renderer.destroy();
     canvasRoot.innerHTML = '';
   }
+  // Drop the previous local/online spectator controller (focus cursor +
+  // easing progress) before this match builds a fresh one below.
+  releaseSpectator();
 
   pauseLobbyMusic();
   audio.play('match_start');
@@ -1244,6 +1352,10 @@ async function beginMatch(): Promise<void> {
       inMatchSettingsButton.classList.add('hidden');
       inMatchFeedbackButton.classList.add('hidden');
       touchControls.hide();
+      // Match finished: release the spectator focus/roster/easing so the
+      // next match starts from a fresh controller (the beginMatch teardown
+      // releases again defensively).
+      releaseSpectator();
       audio.play('match_end');
       resumeLobbyMusic();
       if (isTimedBrawl(settings) && leaderboard) {
@@ -1264,7 +1376,10 @@ async function beginMatch(): Promise<void> {
       const fighters = frame.fighters.map((f, i) => ({ ...f, eliminated: currentAdapter.status(i).eliminated }));
 
       if (currentAdapter.status(LOCAL_SLOT).eliminated && !currentSpectator.isActive) {
-        currentSpectator.activate();
+        // Hand the smoother the renderer's last battle camera (the frame
+        // before this override exists) so the spectator glide starts exactly
+        // where the combat camera was — no jump from the placeholder seed.
+        currentSpectator.activate(localMatch.renderer.lastCamera);
         const status = currentAdapter.status(LOCAL_SLOT);
         spectatorBanner.show(status.placement ?? currentAdapter.fighterCount, currentAdapter.fighterCount);
       }

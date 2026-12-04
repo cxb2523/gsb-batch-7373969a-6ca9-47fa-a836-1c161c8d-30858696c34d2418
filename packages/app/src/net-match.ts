@@ -155,6 +155,13 @@ export interface NetMatchEvents {
    * contract as Match's identical event in match.ts. Never fires if
    * onContextLost already did for the same underlying failure. */
   onRenderStalled?(): void;
+  /** Runs right before a frame is handed to the renderer, exactly like
+   *  MatchEvents.transformFrame in match.ts. The app layer uses it to own
+   *  the shared spectator camera (elimination takeover / cyclic targets /
+   *  overview) and rewrite the frame's cameraOverride; NetMatch itself
+   *  stays unaware of spectator policy. Without this hook the online path
+   *  could not share the local SpectatorController wiring. */
+  transformFrame?(frame: RenderFrame): RenderFrame;
 }
 
 const SNAPSHOT_INTERVAL_MS = 1000 / SNAPSHOT_HZ;
@@ -1102,6 +1109,16 @@ export class NetMatch {
     return !this.spectating && this.mySlot >= 0 ? this.mySlot : -1;
   }
 
+  /** The raw seat slot this connection was assigned, preserved after the
+   *  local player is eliminated (the 'eliminated' control flips the
+   *  `spectating` flag, which makes localSlot() report -1). Returns -1 for
+   *  a true seatless ?watch= spectator. The app's spectator wiring uses
+   *  this to decide whether the elimination-takeover trigger belongs to a
+   *  real seat or to a pure spectator session. */
+  seatSlot(): number {
+    return this.mySlot;
+  }
+
   /** Per-slot display names as last broadcast by the server (lobby, then
    *  matchStart). Presentation-only, never simulation state -- see the
    *  field comment. Callers should use nameFor() rather than indexing this
@@ -1322,7 +1339,10 @@ export class NetMatch {
     };
     this.pendingHitEffects = [];
     this.pendingEliminationEffects = [];
-    this.renderer.render(frame);
+    // Same transform seam Match uses (match.ts's renderFrame): the app layer
+    // rewrites the frame (spectator cameraOverride) before the dumb painter
+    // sees it. No transform installed -> the frame goes through unchanged.
+    this.renderer.render(this.events.transformFrame ? this.events.transformFrame(frame) : frame);
     // Slow-frame attribution (2026-09-15, see docs/MEASUREMENT.md
     // "Slow-frame attribution"): a single comparison on the hot path --
     // the more expensive counter reads below only ever run on frames
